@@ -95,12 +95,9 @@ module.exports = {
 
   readAll() {
     return new Promise((resolve, reject) => {
-      this.conn.readAllItems((err, values) => {
-        if (err) {
-          reject(err);
-        } else {
-          resolve(values);
-        }
+      this.conn.readAllItems((badQualities, values) => {
+          resolve({badQualities, values});
+        
       });
     });
   },

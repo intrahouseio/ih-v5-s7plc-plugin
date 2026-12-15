@@ -10,6 +10,7 @@ let waiting;   // Флаг ожидания завершения операци�
 let toWrite = []; // Массив команд на запись
 let plugin;
 let chanValues = {};
+let chanErrors = new Set();
 let channels = {};
 (async () => {
 
@@ -38,7 +39,7 @@ let channels = {};
       res.push({ id: key, chstatus: 1, title: channels[key] });
     });
     plugin.sendData(res);
-    plugin.log("err " +  util.inspect(err));
+    plugin.log("err " + util.inspect(err));
     plugin.exit(8);
   }
 })();
@@ -53,22 +54,42 @@ let channels = {};
 *     то ожидаем окончания операции (для этого взводим короткий таймер)
 */
 async function sendNext() {
-  if (waiting) {
-    // TODO Если ожидание длится долго - сбросить флаг и выполнить следующую операцию
-    nextTimer = setTimeout(sendNext, 100); // min interval?
-    return;
-  }
+  nextTimer = null;
 
-  let nextDelay = plugin.params.data.polldelay; // стандартный интервал опроса
+  // Уже выполняется операция — ничего не делаем
+  if (waiting) return;
+
+  // Защита от отсутствующего polldelay
+  let nextDelay = Number(plugin?.params?.data?.polldelay);
+  if (!nextDelay || nextDelay < 50) nextDelay = 1000;
+
   waiting = Date.now();
-  if (toWrite.length) {
-    await write();
-    nextDelay = 100; // интервал - чтение после записи
-  } else {
-    await read();
+  
+  try {
+    if (toWrite.length) {
+      await write();
+      nextDelay = 100;           // после записи сразу читаем
+    } else {
+      
+      await read();
+      
+    }
+  } catch (err) {
+    // Логируем ошибку чтения/записи, чтобы не терять её
+    plugin.log('sendNext error: ' + util.inspect(err), 1);
+  } finally {
+    waiting = 0;
+
+    // Если за время операции появились команды записи — выполняем сразу
+    const delay = toWrite.length ? 0 : nextDelay;
+    scheduleNext(delay);
   }
-  waiting = 0;
-  nextTimer = setTimeout(sendNext, nextDelay);
+}
+
+// Единственная точка взвода таймера: всегда гасит предыдущий, цепочка опроса одна
+function scheduleNext(delay) {
+  clearTimeout(nextTimer);
+  nextTimer = setTimeout(sendNext, delay);
 }
 
 /*  read
@@ -83,51 +104,42 @@ async function sendNext() {
 */
 async function read() {
   let res = [];
-  let arr = [];
+  let badArr = [];
   let value;
-  try {
-    const data = await client.readAll();
-    if (data) {
-      Object.keys(data).forEach(key => {
-        if (typeof chanValues[key] !== 'object') chanValues[key] = {}
-        value = data[key];
-        if (plugin.params.data.sendChanges) {
-          if (chanValues[key].value != value) {
-            res.push({ id: key, value: value, chstatus: 0, title: channels[key] });
-            chanValues[key].value = value;
+  
+  const { badQualities, values } = await client.readAll();
+  if (values) {
+    Object.keys(values).forEach(key => {
+      if (typeof chanValues[key] !== 'object') chanValues[key] = {}
+      value = values[key];
+      if (badQualities) {
+        if (typeof value === 'string' && value.startsWith('BAD')) {
+          if (!chanErrors.has(key)) {
+            chanErrors.add(key);
+            res.push({ id: key, chstatus: 1, title: channels[key] })
+            badArr.push(channels[key]);
           }
-        } else {
-          res.push({ id: key, value: value, chstatus: 0, title: channels[key] });
-        }
-      });
-      if (res.length > 0) plugin.sendData(res);
-    }
-  } catch (e) {
-    plugin.log('Group Read error', 1);
-    res = [];
-    errres = [];
-    for (let i = 0; i < plugin.channels.data.length; i++) {
-      client.removeItems();
-      channels = client.addItems([plugin.channels.data[i]]);
-      try {
-        const data = await client.readAll();
-        if (data) {
-          Object.keys(data).forEach(key => {
-            arr.push(plugin.channels.data[i]);
-            res.push({ id: key, value: data[key], chstatus: 0, title: channels[key] });
-          });
-        }
-      } catch (e) {
-        plugin.log('Read error: ' + util.inspect(plugin.channels.data[i].chan), 0);
-        errres.push({ id: plugin.channels.data[i].id, chstatus: 1, title: plugin.channels.data[i].chan });
+          return
+        } 
       }
-    }
+
+      if (plugin.params.data.sendChanges) {
+        if (chanValues[key].value != value) {
+          res.push({ id: key, value: value, chstatus: 0, title: channels[key] });
+          chanValues[key].value = value;
+        }
+      } else {
+        res.push({ id: key, value: value, chstatus: 0, title: channels[key] });
+      }
+      if (chanErrors.has(key)) chanErrors.delete(key);
+    });
+     
     if (res.length > 0) plugin.sendData(res);
-    if (errres.length > 0) plugin.sendData(errres);
-    if (errres.length == plugin.channels.data.length) plugin.exit(2, 'All ' + plugin.channels.data.length + ' tags are unavailable');
-    client.removeItems();
-    channels = client.addItems(arr);
   }
+  if (badArr.length > 0) {
+    plugin.log("badQualities tags" + util.inspect(badArr), 1);
+  }
+
 }
 /*  write
 *   Отправляет команду записи на контроллер и ожидает завершения 
@@ -186,6 +198,9 @@ plugin.onAct(message => {
   });
   // Попытаться отправить на контроллер
   // Сбросить таймер поллинга, чтобы не случилось наложения
+  // Если операция выполняется - команда уйдет сразу после её завершения (см. sendNext)
+  if (waiting) return;
+  // Иначе сбросить таймер поллинга и отправить на контроллер немедленно
   clearTimeout(nextTimer);
   sendNext();
 });
@@ -198,7 +213,7 @@ plugin.channels.onChange(async function (data) {
     channels = {};
     channels = client.addItems(plugin.channels.data);
     chanValues = {};
-    sendNext();
+    scheduleNext(0);
   } catch (e) {
     plugin.log('ERROR onChange: ' + util.inspect(e), 1);
   }
